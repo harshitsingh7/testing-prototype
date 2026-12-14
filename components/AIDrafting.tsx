@@ -19,7 +19,7 @@ import {
   Globe
 } from 'lucide-react';
 import { ThemeToggle } from '../App';
-import { generateLegalDraft } from '../services/geminiService';
+import { generateLegalDraftStream } from '../services/geminiService';
 import { LegalFilingDetails } from '../types';
 
 interface Message {
@@ -163,24 +163,32 @@ const AIDrafting: React.FC<AIDraftingProps> = ({ onBack, isDarkMode, onThemeTogg
       ${docType === "Bail Application" ? `GROUNDS: ${details.bailGrounds || 'Standard grounds of innocence.'}` : ''}
     `;
 
+    const draftMsgId = Date.now().toString();
+    setMessages(prev => [...prev, {
+      id: draftMsgId,
+      role: 'ai',
+      type: 'draft',
+      content: '',
+      timestamp: new Date()
+    }]);
+
     try {
-      const draft = await generateLegalDraft(docType, factString, { userName, state: currentState });
-      setMessages(prev => [...prev, {
-        id: Date.now().toString(),
-        role: 'ai',
-        type: 'draft',
-        content: draft,
-        timestamp: new Date()
-      }]);
+      const finalDraft = await generateLegalDraftStream(
+        docType,
+        factString,
+        { userName, state: currentState },
+        (partialText) => {
+          setMessages(prev => prev.map(m => (m.id === draftMsgId ? { ...m, content: partialText } : m)));
+        }
+      );
+      setMessages(prev => prev.map(m => (m.id === draftMsgId ? { ...m, content: finalDraft } : m)));
     } catch (err: any) {
       console.error("Legal Drafting Error:", err);
-      setMessages(prev => [...prev, { 
-        id: 'err-' + Date.now(), 
-        role: 'ai', 
-        type: 'text', 
-        content: "Neural drafting node busy. Please verify facts and try again.", 
-        timestamp: new Date() 
-      }]);
+      setMessages(prev => prev.map(m => (
+        m.id === draftMsgId
+          ? { ...m, type: 'text', content: "Neural drafting node busy. Please verify facts and try again." }
+          : m
+      )));
     } finally {
       setIsGenerating(false);
     }
@@ -194,15 +202,6 @@ const AIDrafting: React.FC<AIDraftingProps> = ({ onBack, isDarkMode, onThemeTogg
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       audioContextRef.current = new AudioCtx({ sampleRate: 16000 });
       outputAudioContextRef.current = new AudioCtx({ sampleRate: 24000 });
-      
-      if (audioContextRef.current.state === 'suspended') await audioContextRef.current.resume();
-      if (outputAudioContextRef.current.state === 'suspended') await outputAudioContextRef.current.resume();
-
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-
-      const outputNode = outputAudioContextRef.current.createGain();
-      outputNode.connect(outputAudioContextRef.current.destination);
 
       const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${wsProtocol}//${window.location.host}/api/live`);
@@ -218,6 +217,22 @@ const AIDrafting: React.FC<AIDraftingProps> = ({ onBack, isDarkMode, onThemeTogg
         }));
       };
 
+      const outputNode = outputAudioContextRef.current.createGain();
+      outputNode.connect(outputAudioContextRef.current.destination);
+
+      const micPromise = Promise.all([
+        audioContextRef.current.state === 'suspended' ? audioContextRef.current.resume() : Promise.resolve(),
+        outputAudioContextRef.current.state === 'suspended' ? outputAudioContextRef.current.resume() : Promise.resolve(),
+        navigator.mediaDevices.getUserMedia({ audio: true }),
+      ]).then(([, , stream]) => {
+        if (wsRef.current !== ws) {
+          stream.getTracks().forEach(track => track.stop());
+          return null;
+        }
+        mediaStreamRef.current = stream;
+        return stream;
+      });
+
       ws.onmessage = async (event) => {
         if (wsRef.current !== ws) return;
         try {
@@ -230,13 +245,22 @@ const AIDrafting: React.FC<AIDraftingProps> = ({ onBack, isDarkMode, onThemeTogg
           }
 
           if (data.ready) {
+            let stream: MediaStream | null = null;
+            try {
+              stream = await micPromise;
+            } catch {
+              stopVoice();
+              alert("Microphone connection failed. Ensure browser permissions are enabled.");
+              return;
+            }
+            if (!stream || wsRef.current !== ws) return;
             setIsConnecting(false);
             setIsVoiceActive(true);
             isVoiceActiveRef.current = true;
-            if (audioContextRef.current && mediaStreamRef.current) {
-              const source = audioContextRef.current.createMediaStreamSource(mediaStreamRef.current);
+            if (audioContextRef.current) {
+              const source = audioContextRef.current.createMediaStreamSource(stream);
               sourceNodeRef.current = source;
-              const scriptProcessor = audioContextRef.current.createScriptProcessor(4096, 1, 1);
+              const scriptProcessor = audioContextRef.current.createScriptProcessor(2048, 1, 1);
               processorRef.current = scriptProcessor;
               scriptProcessor.onaudioprocess = (e) => {
                 if (!isVoiceActiveRef.current || wsRef.current?.readyState !== WebSocket.OPEN) return;

@@ -87,6 +87,31 @@ function getErrorInfo(err: unknown): { status: number; message: string } {
   return { status, message };
 }
 
+const MAX_CACHE_ENTRIES = 200;
+const responseCache = new Map<string, string>();
+
+function getCachedResponse(key: string): string | undefined {
+  const hit = responseCache.get(key);
+  if (hit !== undefined) {
+    // Refresh LRU order
+    responseCache.delete(key);
+    responseCache.set(key, hit);
+  }
+  return hit;
+}
+
+function setCachedResponse(key: string, value: string): void {
+  if (responseCache.has(key)) {
+    responseCache.delete(key);
+  } else if (responseCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = responseCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      responseCache.delete(oldestKey);
+    }
+  }
+  responseCache.set(key, value);
+}
+
 function ensureApiKey(res: Response): boolean {
   if (!process.env.GEMINI_API_KEY) {
     res.status(500).json({ error: 'Gemini API key is not configured on the server.' });
@@ -99,7 +124,7 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '50mb' }));
 
-  // 1. Legal Draft Generation
+  // 1. Legal Draft Generation (non-streaming fallback)
   app.post('/api/gemini/draft', async (req: Request, res: Response) => {
     if (!ensureApiKey(res)) return;
     try {
@@ -117,7 +142,7 @@ async function startServer() {
         contents: prompt,
         config: {
           systemInstruction: SYSTEM_PROMPT_ARCHITECT,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         },
       });
 
@@ -131,7 +156,53 @@ async function startServer() {
     }
   });
 
-  // 2. Drafting Intake Chat
+  // 1b. Legal Draft Generation (SSE Streaming for fast time-to-first-token)
+  app.post('/api/gemini/draft-stream', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const { docType, details, context } = req.body ?? {};
+    if (typeof docType !== 'string' || !docType.trim() || typeof details !== 'string' || !details.trim()) {
+      res.status(400).json({ error: 'Invalid drafting request parameters.' });
+      return;
+    }
+
+    const userName = typeof context?.userName === 'string' && context.userName.trim() ? context.userName.trim() : 'Advocate';
+    const state = typeof context?.state === 'string' && context.state.trim() ? context.state.trim() : 'Delhi';
+    const prompt = `Draft a professional ${docType} for Advocate ${userName} in ${state}. FACTS: ${details}`;
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    try {
+      const stream = await ai.models.generateContentStream({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          systemInstruction: SYSTEM_PROMPT_ARCHITECT,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        },
+      });
+
+      for await (const chunk of stream) {
+        const text = chunk.text;
+        if (text) {
+          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+        }
+      }
+
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+    } catch (err) {
+      console.error('Legal Drafting Stream Error:', err);
+      const { message } = getErrorInfo(err);
+      res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
+      res.end();
+    }
+  });
+
+  // 2. Drafting Intake Chat (low-latency interactive replies)
   app.post('/api/gemini/draft-chat', async (req: Request, res: Response) => {
     if (!ensureApiKey(res)) return;
     try {
@@ -145,7 +216,8 @@ async function startServer() {
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
-          systemInstruction: 'You are the Juritix Clerk. Guide the advocate through document intake.',
+          systemInstruction: 'You are the Juritix Clerk. Guide the advocate through document intake concisely and directly.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
@@ -157,7 +229,7 @@ async function startServer() {
     }
   });
 
-  // 3. IPC <-> BNS Comparison
+  // 3. IPC <-> BNS Comparison (low latency + cache)
   app.post('/api/gemini/compare-law', async (req: Request, res: Response) => {
     if (!ensureApiKey(res)) return;
     try {
@@ -167,16 +239,28 @@ async function startServer() {
         return;
       }
 
+      const cacheKey = `compare:${query.trim().toLowerCase()}`;
+      const cached = getCachedResponse(cacheKey);
+      if (cached !== undefined) {
+        res.json({ text: cached });
+        return;
+      }
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `Perform IPC to BNS mapping for: "${query}"`,
         config: {
           systemInstruction:
             'Map IPC to BNS precisely in Markdown tables. Highlight specific changes in elements of offense or sentencing.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
-      res.json({ text: response.text || 'No mapping found.' });
+      const text = response.text || 'No mapping found.';
+      if (response.text) {
+        setCachedResponse(cacheKey, text);
+      }
+      res.json({ text });
     } catch (err) {
       console.error('Law Bridge Error:', err);
       const { status, message } = getErrorInfo(err);
@@ -184,13 +268,20 @@ async function startServer() {
     }
   });
 
-  // 4. Legal Precedent Search
+  // 4. Legal Precedent Search (low latency + cache)
   app.post('/api/gemini/search', async (req: Request, res: Response) => {
     if (!ensureApiKey(res)) return;
     try {
       const { query } = req.body ?? {};
       if (typeof query !== 'string' || !query.trim()) {
         res.status(400).json({ error: 'Search query is required.' });
+        return;
+      }
+
+      const cacheKey = `search:${query.trim().toLowerCase()}`;
+      const cached = getCachedResponse(cacheKey);
+      if (cached !== undefined) {
+        res.json({ text: cached });
         return;
       }
 
@@ -201,10 +292,15 @@ async function startServer() {
         config: {
           systemInstruction:
             'You are an expert Indian Legal Researcher. Provide precise answers with real or highly probable citations in standard format (e.g., [Party] v. [Party], [Year] SCC).',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
-      res.json({ text: response.text || '' });
+      const text = response.text || '';
+      if (text) {
+        setCachedResponse(cacheKey, text);
+      }
+      res.json({ text });
     } catch (err) {
       console.error('Neural Search Error:', err);
       const { status, message } = getErrorInfo(err);
@@ -212,7 +308,7 @@ async function startServer() {
     }
   });
 
-  // 5. Workspace Document Analysis
+  // 5. Workspace Document Analysis (low latency)
   app.post('/api/gemini/workspace-analyze', async (req: Request, res: Response) => {
     if (!ensureApiKey(res)) return;
     try {
@@ -243,6 +339,7 @@ async function startServer() {
         config: {
           systemInstruction:
             'You are the Juritix AI Architect. Ground all answers strictly in the provided file text.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
@@ -320,6 +417,9 @@ async function startServer() {
           systemInstruction: isReportRequest
             ? 'You are a professional legal analyst. Provide a formal, structured Case Brief with sections: CASE TITLE, PARTIES, JURISDICTION, CORE FACTS, LEGAL ISSUES, ARGUMENTS, PRAYERS, and CITATIONS. Be precise and ground everything in the provided documents.'
             : 'Analyze the provided documents collectively with legal precision. Ground all answers in the text or images. If information is across multiple files, consolidate it.',
+          thinkingConfig: {
+            thinkingLevel: isReportRequest ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          },
         },
       });
 

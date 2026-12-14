@@ -444,9 +444,7 @@ const CaseVault: React.FC<CaseVaultProps> = ({ onBack, onThemeToggle, isDarkMode
     try {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       outputAudioContextRef.current = new AudioCtx({ sampleRate: 24000 });
-      if (outputAudioContextRef.current.state === 'suspended') {
-        await outputAudioContextRef.current.resume();
-      }
+      audioContextRef.current = new AudioCtx({ sampleRate: 16000 });
 
       const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${wsProtocol}//${window.location.host}/api/live`);
@@ -461,6 +459,19 @@ const CaseVault: React.FC<CaseVaultProps> = ({ onBack, onThemeToggle, isDarkMode
         }));
       };
 
+      const micPromise = Promise.all([
+        outputAudioContextRef.current.state === 'suspended' ? outputAudioContextRef.current.resume() : Promise.resolve(),
+        audioContextRef.current.state === 'suspended' ? audioContextRef.current.resume() : Promise.resolve(),
+        navigator.mediaDevices.getUserMedia({ audio: true }),
+      ]).then(([, , stream]) => {
+        if (wsRef.current !== ws) {
+          stream.getTracks().forEach(track => track.stop());
+          return null;
+        }
+        micStreamRef.current = stream;
+        return stream;
+      });
+
       ws.onmessage = async (event) => {
         if (wsRef.current !== ws) return;
         try {
@@ -473,9 +484,18 @@ const CaseVault: React.FC<CaseVaultProps> = ({ onBack, onThemeToggle, isDarkMode
           }
 
           if (message.ready) {
+            let stream: MediaStream | null = null;
+            try {
+              stream = await micPromise;
+            } catch (err) {
+              console.error("Microphone access denied:", err);
+              stopLiveSession();
+              return;
+            }
+            if (!stream || wsRef.current !== ws) return;
             setIsLiveActive(true);
             setIsLiveConnecting(false);
-            setupAudioInput();
+            setupAudioInput(stream);
             return;
           }
 
@@ -507,22 +527,15 @@ const CaseVault: React.FC<CaseVaultProps> = ({ onBack, onThemeToggle, isDarkMode
     }
   };
 
-  const setupAudioInput = async () => {
+  const setupAudioInput = (stream: MediaStream) => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      micStreamRef.current = stream;
-
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      const audioContext = new AudioCtx({ sampleRate: 16000 });
-      if (audioContext.state === 'suspended') {
-        await audioContext.resume();
-      }
-      audioContextRef.current = audioContext;
+      const audioContext = audioContextRef.current;
+      if (!audioContext) return;
       
       const source = audioContext.createMediaStreamSource(stream);
       sourceRef.current = source;
       
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      const processor = audioContext.createScriptProcessor(2048, 1, 1);
       processorRef.current = processor;
       
       processor.onaudioprocess = (e) => {
