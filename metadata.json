@@ -1,0 +1,12 @@
+{
+  "name": "Juritix - Advanced Legal Suite",
+  "description": "A premium legal platform for advocates, featuring court resource access, legal library, and professional management tools with advanced neural branding.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
